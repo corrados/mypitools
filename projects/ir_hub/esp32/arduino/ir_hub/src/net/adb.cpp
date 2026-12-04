@@ -398,15 +398,29 @@ bool sign_token(const uint8_t* token, size_t length, std::vector<uint8_t>& signa
     if (length != 20) {
         return false;
     }
-    if (esp_get_free_heap_size() < 12000 ||
-        heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 12000) {
+    const uint32_t free_heap = esp_get_free_heap_size();
+    const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (free_heap < 12000 || free_internal < 12000) {
         ESP_LOGW(TAG, "low heap for auth sign heap=%u internal=%u",
-                 static_cast<unsigned>(esp_get_free_heap_size()),
-                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+                 static_cast<unsigned>(free_heap),
+                 static_cast<unsigned>(free_internal));
         return false;
     }
     static uint8_t sig_buf[256];
     size_t signature_length = 0;
+    if (!mbedtls_svc_key_id_is_null(s_psa_key_id)) {
+        const psa_status_t status = psa_sign_hash(s_psa_key_id, PSA_ALG_RSA_PKCS1V15_SIGN(PSA_ALG_SHA_1),
+                                                  token, length, sig_buf, sizeof(sig_buf),
+                                                  &signature_length);
+        if (status == PSA_SUCCESS) {
+            signature.assign(sig_buf, sig_buf + signature_length);
+            return true;
+        }
+        ESP_LOGW(TAG, "PSA sign failed: -0x%04x heap=%u internal=%u; trying pk_sign",
+                 static_cast<unsigned>(-static_cast<int>(status)),
+                 static_cast<unsigned>(esp_get_free_heap_size()),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+    }
     const int ret = mbedtls_pk_sign(&s_key, MBEDTLS_MD_SHA1, token, length, sig_buf, sizeof(sig_buf),
                                     &signature_length);
     if (ret != 0) {
@@ -564,6 +578,14 @@ void disconnect(const char* reason) {
 }
 
 bool connect_and_handshake() {
+    const uint32_t free_heap = esp_get_free_heap_size();
+    const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (free_heap < 16000 || free_internal < 16000) {
+        ESP_LOGW(TAG, "skip connect, low heap=%u internal=%u",
+                 static_cast<unsigned>(free_heap),
+                 static_cast<unsigned>(free_internal));
+        return false;
+    }
     if (!ensure_key()) {
         return false;
     }
@@ -574,10 +596,13 @@ bool connect_and_handshake() {
         return false;
     }
 
-    ESP_LOGI(TAG, "connecting to %s:%u", config::kFireTvHost, kAdbPort);
+    ESP_LOGI(TAG, "connecting to %s:%u heap=%u internal=%u", config::kFireTvHost, kAdbPort,
+             static_cast<unsigned>(esp_get_free_heap_size()),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
     s_client.setTimeout(kConnectTimeoutMs);
     if (!s_client.connect(address, kAdbPort, kConnectTimeoutMs)) {
         ESP_LOGW(TAG, "connect to %s:%u failed", config::kFireTvHost, kAdbPort);
+        s_client.stop();
         return false;
     }
     s_client.setNoDelay(true);
@@ -641,8 +666,13 @@ bool open_shell() {
 void send_queued_commands() {
     AdbItem item = {};
     size_t sent = 0;
-    while (s_shell_ready && sent < kSendBatch && in_flight_count() < kMaxInFlight &&
+    while (s_shell_ready && sent < kSendBatch &&
            xQueueReceive(s_queue, &item, 0) == pdTRUE) {
+        if (in_flight_count() >= kMaxInFlight) {
+            // Self-heal if OKAY accounting desyncs; otherwise Fire TV control stalls.
+            ESP_LOGW(TAG, "reset inflight counter (%u)", static_cast<unsigned>(in_flight_count()));
+            clear_sent_times();
+        }
         char command[256] = {};
         if (!build_shell_command(item.key, command, sizeof(command))) {
             ESP_LOGW(TAG, "invalid command '%s'", item.key);
