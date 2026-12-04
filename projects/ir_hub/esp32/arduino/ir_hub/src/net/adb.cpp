@@ -398,6 +398,13 @@ bool sign_token(const uint8_t* token, size_t length, std::vector<uint8_t>& signa
     if (length != 20) {
         return false;
     }
+    if (esp_get_free_heap_size() < 12000 ||
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 12000) {
+        ESP_LOGW(TAG, "low heap for auth sign heap=%u internal=%u",
+                 static_cast<unsigned>(esp_get_free_heap_size()),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+        return false;
+    }
     static uint8_t sig_buf[256];
     size_t signature_length = 0;
     const int ret = mbedtls_pk_sign(&s_key, MBEDTLS_MD_SHA1, token, length, sig_buf, sizeof(sig_buf),
@@ -660,10 +667,8 @@ void adb_task(void*) {
     while (true) {
       try {
         if (!s_enabled.load()) {
-            if (s_client.connected()) {
-                disconnect("adb disabled");
-            }
-            vTaskDelay(pdMS_TO_TICKS(500));
+            s_connected.store(s_shell_ready && s_client.connected());
+            vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
         if (WiFi.status() != WL_CONNECTED) {
@@ -813,7 +818,9 @@ const AdbStats& stats() {
 void set_enabled(bool enabled) {
     s_enabled.store(enabled);
     if (!enabled) {
-        disconnect("adb disabled");
+        s_connected.store(false);
+    } else {
+        s_connected.store(s_shell_ready && s_client.connected());
     }
 }
 
