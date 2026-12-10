@@ -245,11 +245,7 @@ bool send_packet(uint32_t command, uint32_t arg0, uint32_t arg1, const uint8_t* 
     write_le32(header + 12, static_cast<uint32_t>(length));
     write_le32(header + 16, checksum(data, length));
     write_le32(header + 20, command ^ 0xffffffffU);
-    ESP_LOGI(TAG, "tx cmd=0x%08x arg0=%u arg1=%u len=%u inflight=%u q=%u",
-             static_cast<unsigned>(command), static_cast<unsigned>(arg0),
-             static_cast<unsigned>(arg1), static_cast<unsigned>(length),
-             static_cast<unsigned>(in_flight_count()),
-             static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0));
+
     if (!write_all(header, sizeof(header))) {
         disconnect("write failed");
         return false;
@@ -407,7 +403,7 @@ bool ensure_key() {
     }
 
     s_key_ready = true;
-    ESP_LOGI(TAG, "RSA key ready");
+    ESP_LOGD(TAG, "RSA key ready");
     return true;
 }
 
@@ -578,11 +574,7 @@ void observe_shell_output(const Packet& packet) {
 }
 
 void disconnect(const char* reason) {
-    ESP_LOGI(TAG, "disconnected: %s heap=%u internal=%u min=%u inflight=%u", reason,
-             static_cast<unsigned>(esp_get_free_heap_size()),
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-             static_cast<unsigned>(ESP.getMinFreeHeap()),
-             static_cast<unsigned>(in_flight_count()));
+    ESP_LOGW(TAG, "disconnected: %s", reason);
     std::strncpy(s_last_disconnect_reason, reason != nullptr ? reason : "unknown",
                  sizeof(s_last_disconnect_reason) - 1);
     s_last_disconnect_reason[sizeof(s_last_disconnect_reason) - 1] = '\0';
@@ -624,10 +616,7 @@ bool connect_and_handshake() {
         return false;
     }
 
-    ESP_LOGI(TAG, "connecting to %s:%u heap=%u internal=%u min=%u", config::kFireTvHost, kAdbPort,
-             static_cast<unsigned>(esp_get_free_heap_size()),
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-             static_cast<unsigned>(ESP.getMinFreeHeap()));
+    ESP_LOGD(TAG, "connecting to %s:%u", config::kFireTvHost, kAdbPort);
     s_client.setTimeout(kConnectTimeoutMs);
     if (!s_client.connect(address, kAdbPort, kConnectTimeoutMs)) {
         ESP_LOGW(TAG, "connect to %s:%u failed", config::kFireTvHost, kAdbPort);
@@ -696,22 +685,10 @@ bool open_shell() {
 void send_queued_commands() {
     AdbItem item = {};
     size_t sent = 0;
-    static uint32_t last_pause_log_ms = 0;
     while (s_shell_ready && sent < kSendBatch && in_flight_count() < kMaxInFlight) {
         const uint32_t free_heap = esp_get_free_heap_size();
         const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-        const uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
         if (free_heap < 6000 || free_internal < 8000) {
-            const uint32_t now_ms = millis();
-            if (static_cast<uint32_t>(now_ms - last_pause_log_ms) >= 5000) {
-                last_pause_log_ms = now_ms;
-                ESP_LOGW(TAG, "pause send, low heap=%u internal=%u largest=%u inflight=%u q=%u",
-                         static_cast<unsigned>(free_heap),
-                         static_cast<unsigned>(free_internal),
-                         static_cast<unsigned>(largest),
-                         static_cast<unsigned>(in_flight_count()),
-                         static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0));
-            }
             break;
         }
         if (xQueueReceive(s_queue, &item, 0) != pdTRUE) {
@@ -755,19 +732,15 @@ void adb_task(void*) {
         if (s_client.connected()) {
             if (static_cast<int32_t>(millis() - s_last_status_log_ms) >= 5000) {
                 s_last_status_log_ms = millis();
-                ESP_LOGI(TAG, "status conn=%d shell=%d inflight=%u q=%u heap=%u int=%u largest=%u min=%u wr_ok=%u wr_fail=%u ok=%u wrte=%u clse=%u drop=%u last=%s",
+                ESP_LOGD(TAG, "status conn=%d shell=%d inflight=%u q=%u heap=%u int=%u min=%u ok=%u wrte=%u drop=%u last=%s",
                          s_connected.load() ? 1 : 0, s_shell_ready ? 1 : 0,
                          static_cast<unsigned>(in_flight_count()),
                          static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0),
                          static_cast<unsigned>(esp_get_free_heap_size()),
                          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
                          static_cast<unsigned>(ESP.getMinFreeHeap()),
-                         static_cast<unsigned>(s_stats.write_ok),
-                         static_cast<unsigned>(s_stats.write_fail),
                          static_cast<unsigned>(s_stats.okay_recv),
                          static_cast<unsigned>(s_stats.wrte_recv),
-                         static_cast<unsigned>(s_stats.clse_recv),
                          static_cast<unsigned>(s_stats.dropped),
                          s_last_disconnect_reason);
             }
@@ -801,11 +774,7 @@ void adb_task(void*) {
             }
             s_last_packet_ms = millis();
             ++s_stats.packets_read;
-            ESP_LOGI(TAG, "rx cmd=0x%08x arg0=%u arg1=%u len=%u inflight=%u q=%u",
-                     static_cast<unsigned>(packet.command), static_cast<unsigned>(packet.arg0),
-                     static_cast<unsigned>(packet.arg1), static_cast<unsigned>(packet.length),
-                     static_cast<unsigned>(in_flight_count()),
-                     static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0));
+
 
             switch (packet.command) {
                 case kCmdAuth:
@@ -822,7 +791,7 @@ void adb_task(void*) {
                     // drops an otherwise healthy connection every 5 minutes.
                     s_last_packet_ms = 0;
                     s_reconnect_delay_ms = kReconnectMs;
-                    ESP_LOGI(TAG, "ADB connected");
+                    ESP_LOGD(TAG, "ADB connected");
                     if (!open_shell()) {
                         disconnect("shell open failed");
                     }
@@ -835,7 +804,7 @@ void adb_task(void*) {
                         s_connected.store(true);
                         clear_sent_times();
                         reset_shell_output();
-                        ESP_LOGI(TAG, "shell ready");
+                        ESP_LOGD(TAG, "shell ready");
                     } else if (s_shell_ready && packet.arg1 == kLocalId) {
                         const uint32_t sent_us = pop_sent_time();
                         if (sent_us != 0) {
@@ -906,16 +875,9 @@ bool submit(const char* command) {
     }
     const uint32_t free_heap = esp_get_free_heap_size();
     const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    const uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     const size_t queued = uxQueueMessagesWaiting(s_queue);
     if (free_heap < 8000 || free_internal < 10000 || queued >= (kQueueLength - 4) || in_flight_count() >= kMaxInFlight) {
         ++s_stats.dropped;
-        ESP_LOGW(TAG, "drop %s: heap=%u internal=%u largest=%u q=%u inflight=%u", command,
-                 static_cast<unsigned>(free_heap),
-                 static_cast<unsigned>(free_internal),
-                 static_cast<unsigned>(largest),
-                 static_cast<unsigned>(queued),
-                 static_cast<unsigned>(in_flight_count()));
         return false;
     }
     AdbItem item = {};
