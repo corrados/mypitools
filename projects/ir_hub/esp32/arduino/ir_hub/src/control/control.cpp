@@ -15,6 +15,7 @@
 #include "ir/ir_tx.hpp"
 #include "net/adb.hpp"
 #include "net/radio_socket.hpp"
+#include "config.hpp"
 #include "output/rgb_led.hpp"
 
 namespace irhub::control {
@@ -58,9 +59,11 @@ void send_ir(ir::Device device, const char* command, uint8_t repeat) {
 
 void radio_off_timer_cb(void*) {
     s_radio_timer_active.store(false);
+#if IR_HUB_RADIO_SOCKET_ENABLED
     if (!radio_socket::switch_power(false)) {
         ESP_LOGW(TAG, "radio-off queue full");
     }
+#endif
 }
 
 void reset_radio_off_timer() {
@@ -181,9 +184,11 @@ void execute_action(const Action& action) {
             vTaskDelay(pdMS_TO_TICKS(action.delay_ms));
             break;
         case ActionKind::RadioPowerOn:
+#if IR_HUB_RADIO_SOCKET_ENABLED
             if (!radio_socket::switch_power(true)) {
                 ESP_LOGW(TAG, "radio-on queue full");
             }
+#endif
             break;
         case ActionKind::ColdStartCheck:
             cold_start_check();

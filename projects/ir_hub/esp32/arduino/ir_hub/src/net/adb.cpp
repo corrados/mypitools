@@ -696,15 +696,22 @@ bool open_shell() {
 void send_queued_commands() {
     AdbItem item = {};
     size_t sent = 0;
+    static uint32_t last_pause_log_ms = 0;
     while (s_shell_ready && sent < kSendBatch && in_flight_count() < kMaxInFlight) {
         const uint32_t free_heap = esp_get_free_heap_size();
         const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-        if (free_heap < 12000 || free_internal < 12000) {
-            ESP_LOGW(TAG, "pause send, low heap=%u internal=%u inflight=%u q=%u",
-                     static_cast<unsigned>(free_heap),
-                     static_cast<unsigned>(free_internal),
-                     static_cast<unsigned>(in_flight_count()),
-                     static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0));
+        const uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+        if (free_heap < 6000 || free_internal < 8000) {
+            const uint32_t now_ms = millis();
+            if (static_cast<uint32_t>(now_ms - last_pause_log_ms) >= 5000) {
+                last_pause_log_ms = now_ms;
+                ESP_LOGW(TAG, "pause send, low heap=%u internal=%u largest=%u inflight=%u q=%u",
+                         static_cast<unsigned>(free_heap),
+                         static_cast<unsigned>(free_internal),
+                         static_cast<unsigned>(largest),
+                         static_cast<unsigned>(in_flight_count()),
+                         static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0));
+            }
             break;
         }
         if (xQueueReceive(s_queue, &item, 0) != pdTRUE) {
@@ -748,12 +755,13 @@ void adb_task(void*) {
         if (s_client.connected()) {
             if (static_cast<int32_t>(millis() - s_last_status_log_ms) >= 5000) {
                 s_last_status_log_ms = millis();
-                ESP_LOGI(TAG, "status conn=%d shell=%d inflight=%u q=%u heap=%u int=%u min=%u wr_ok=%u wr_fail=%u ok=%u wrte=%u clse=%u drop=%u last=%s",
+                ESP_LOGI(TAG, "status conn=%d shell=%d inflight=%u q=%u heap=%u int=%u largest=%u min=%u wr_ok=%u wr_fail=%u ok=%u wrte=%u clse=%u drop=%u last=%s",
                          s_connected.load() ? 1 : 0, s_shell_ready ? 1 : 0,
                          static_cast<unsigned>(in_flight_count()),
                          static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0),
                          static_cast<unsigned>(esp_get_free_heap_size()),
                          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
                          static_cast<unsigned>(ESP.getMinFreeHeap()),
                          static_cast<unsigned>(s_stats.write_ok),
                          static_cast<unsigned>(s_stats.write_fail),
@@ -898,12 +906,14 @@ bool submit(const char* command) {
     }
     const uint32_t free_heap = esp_get_free_heap_size();
     const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     const size_t queued = uxQueueMessagesWaiting(s_queue);
-    if (free_heap < 12000 || free_internal < 12000 || queued >= (kQueueLength - 4) || in_flight_count() >= kMaxInFlight) {
+    if (free_heap < 8000 || free_internal < 10000 || queued >= (kQueueLength - 4) || in_flight_count() >= kMaxInFlight) {
         ++s_stats.dropped;
-        ESP_LOGW(TAG, "drop %s: heap=%u internal=%u q=%u inflight=%u", command,
+        ESP_LOGW(TAG, "drop %s: heap=%u internal=%u largest=%u q=%u inflight=%u", command,
                  static_cast<unsigned>(free_heap),
                  static_cast<unsigned>(free_internal),
+                 static_cast<unsigned>(largest),
                  static_cast<unsigned>(queued),
                  static_cast<unsigned>(in_flight_count()));
         return false;
