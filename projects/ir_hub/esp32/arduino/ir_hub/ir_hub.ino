@@ -80,8 +80,9 @@ void handle_serial_command() {
                         Serial.println("ps3test rejected");
                     }
                 } else if (std::strcmp(command, "ADB") == 0) {
-                    Serial.printf("adb=%s\n",
-                                  irhub::adb::connected() ? "connected" : "disconnected");
+                    char st[384] = {};
+                    irhub::adb::format_status(st, sizeof(st));
+                    Serial.printf("%s", st);
                 } else if (std::strcmp(command, "ADBKEY") == 0) {
                     std::string key;
                     if (irhub::adb::public_key_line(key)) {

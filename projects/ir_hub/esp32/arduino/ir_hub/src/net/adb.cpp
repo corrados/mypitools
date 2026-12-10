@@ -60,7 +60,7 @@ constexpr uint16_t kAdbPort = 5555;
 constexpr uint32_t kProtocolVersion = 0x01000000U;
 constexpr uint32_t kMaxPayload = 1024U;
 constexpr uint32_t kReconnectMs = 5000U;
-constexpr size_t kMaxInFlight = 32;
+constexpr size_t kMaxInFlight = 8;
 constexpr uint32_t kAuthWaitMs = 60000U;
 constexpr uint32_t kAuthRetryDelayMs = 30000U;
 constexpr uint32_t kConnectTimeoutMs = 3000U;
@@ -76,9 +76,9 @@ constexpr uint32_t kCmdOpen = 0x4e45504fU;
 constexpr uint32_t kCmdOkay = 0x59414b4fU;
 constexpr uint32_t kCmdWrte = 0x45545257U;
 constexpr uint32_t kCmdClse = 0x45534c43U;
-constexpr size_t kQueueLength = 64;
-constexpr size_t kSendBatch = 8;
-constexpr uint32_t kWriteRetries = 2000;
+constexpr size_t kQueueLength = 24;
+constexpr size_t kSendBatch = 4;
+constexpr uint32_t kWriteRetries = 200;
 constexpr uint32_t kWriteSelectTimeoutUs = 10000;
 constexpr size_t kTaskStack = 4096;
 constexpr UBaseType_t kTaskPriority = 2;
@@ -117,10 +117,12 @@ size_t s_sent_head = 0;
 size_t s_sent_tail = 0;
 uint32_t s_remote_id = 0;
 uint32_t s_last_packet_ms = 0;
+uint32_t s_last_status_log_ms = 0;
 std::atomic<bool> s_connected{false};
 uint32_t s_reconnect_delay_ms = kReconnectMs;
 uint32_t s_auth_wait_deadline_ms = 0;
 std::atomic<bool> s_enabled{true};
+char s_last_disconnect_reason[32] = "none";
 AdbStats s_stats;
 
 void disconnect(const char* reason);
@@ -179,12 +181,14 @@ bool write_all(const uint8_t* data, size_t length) {
         if (!s_client.connected()) {
             ESP_LOGW(TAG, "write failed: disconnected at %u/%u", static_cast<unsigned>(offset),
                      static_cast<unsigned>(length));
+            ++s_stats.write_fail;
             return false;
         }
         const int fd = s_client.fd();
         if (fd < 0) {
             ESP_LOGW(TAG, "write failed: bad fd at %u/%u", static_cast<unsigned>(offset),
                      static_cast<unsigned>(length));
+            ++s_stats.write_fail;
             return false;
         }
         fd_set write_set;
@@ -195,12 +199,16 @@ bool write_all(const uint8_t* data, size_t length) {
         const int ready = ::select(fd + 1, nullptr, &write_set, nullptr, &timeout);
         if (ready < 0 && errno != EINTR) {
             ESP_LOGW(TAG, "write failed: select fd=%d errno=%d", fd, errno);
+            ++s_stats.write_fail;
             return false;
         }
         if (ready <= 0) {
             if (++retries > kWriteRetries) {
-                ESP_LOGW(TAG, "write failed: select timeout fd=%d at %u/%u", fd,
-                         static_cast<unsigned>(offset), static_cast<unsigned>(length));
+                ESP_LOGW(TAG, "write failed: select timeout fd=%d at %u/%u inflight=%u", fd,
+                         static_cast<unsigned>(offset), static_cast<unsigned>(length),
+                         static_cast<unsigned>(in_flight_count()));
+                ++s_stats.timeouts;
+                ++s_stats.write_fail;
                 return false;
             }
             continue;
@@ -214,11 +222,14 @@ bool write_all(const uint8_t* data, size_t length) {
         if (written == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINPROGRESS)) {
             ESP_LOGW(TAG, "write failed: send fd=%d errno=%d at %u/%u", fd, errno,
                      static_cast<unsigned>(offset), static_cast<unsigned>(length));
+            ++s_stats.write_fail;
             return false;
         }
         if (++retries > kWriteRetries) {
             ESP_LOGW(TAG, "write failed: send busy fd=%d errno=%d at %u/%u", fd, errno,
                      static_cast<unsigned>(offset), static_cast<unsigned>(length));
+            ++s_stats.timeouts;
+            ++s_stats.write_fail;
             return false;
         }
     }
@@ -234,6 +245,11 @@ bool send_packet(uint32_t command, uint32_t arg0, uint32_t arg1, const uint8_t* 
     write_le32(header + 12, static_cast<uint32_t>(length));
     write_le32(header + 16, checksum(data, length));
     write_le32(header + 20, command ^ 0xffffffffU);
+    ESP_LOGI(TAG, "tx cmd=0x%08x arg0=%u arg1=%u len=%u inflight=%u q=%u",
+             static_cast<unsigned>(command), static_cast<unsigned>(arg0),
+             static_cast<unsigned>(arg1), static_cast<unsigned>(length),
+             static_cast<unsigned>(in_flight_count()),
+             static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0));
     if (!write_all(header, sizeof(header))) {
         disconnect("write failed");
         return false;
@@ -242,6 +258,7 @@ bool send_packet(uint32_t command, uint32_t arg0, uint32_t arg1, const uint8_t* 
         disconnect("write failed");
         return false;
     }
+    ++s_stats.write_ok;
     return true;
 }
 
@@ -561,7 +578,14 @@ void observe_shell_output(const Packet& packet) {
 }
 
 void disconnect(const char* reason) {
-    ESP_LOGI(TAG, "disconnected: %s", reason);
+    ESP_LOGI(TAG, "disconnected: %s heap=%u internal=%u min=%u inflight=%u", reason,
+             static_cast<unsigned>(esp_get_free_heap_size()),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(ESP.getMinFreeHeap()),
+             static_cast<unsigned>(in_flight_count()));
+    std::strncpy(s_last_disconnect_reason, reason != nullptr ? reason : "unknown",
+                 sizeof(s_last_disconnect_reason) - 1);
+    s_last_disconnect_reason[sizeof(s_last_disconnect_reason) - 1] = '\0';
     s_connected.store(false);
     s_shell_ready = false;
     clear_sent_times();
@@ -578,30 +602,36 @@ void disconnect(const char* reason) {
 }
 
 bool connect_and_handshake() {
+    ++s_stats.connect_attempts;
     const uint32_t free_heap = esp_get_free_heap_size();
     const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     if (free_heap < 16000 || free_internal < 16000) {
         ESP_LOGW(TAG, "skip connect, low heap=%u internal=%u",
                  static_cast<unsigned>(free_heap),
                  static_cast<unsigned>(free_internal));
+        ++s_stats.connect_failures;
         return false;
     }
     if (!ensure_key()) {
+        ++s_stats.connect_failures;
         return false;
     }
 
     IPAddress address;
     if (!WiFi.hostByName(config::kFireTvHost, address)) {
         ESP_LOGW(TAG, "cannot resolve %s", config::kFireTvHost);
+        ++s_stats.connect_failures;
         return false;
     }
 
-    ESP_LOGI(TAG, "connecting to %s:%u heap=%u internal=%u", config::kFireTvHost, kAdbPort,
+    ESP_LOGI(TAG, "connecting to %s:%u heap=%u internal=%u min=%u", config::kFireTvHost, kAdbPort,
              static_cast<unsigned>(esp_get_free_heap_size()),
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(ESP.getMinFreeHeap()));
     s_client.setTimeout(kConnectTimeoutMs);
     if (!s_client.connect(address, kAdbPort, kConnectTimeoutMs)) {
         ESP_LOGW(TAG, "connect to %s:%u failed", config::kFireTvHost, kAdbPort);
+        ++s_stats.connect_failures;
         s_client.stop();
         return false;
     }
@@ -666,12 +696,19 @@ bool open_shell() {
 void send_queued_commands() {
     AdbItem item = {};
     size_t sent = 0;
-    while (s_shell_ready && sent < kSendBatch &&
-           xQueueReceive(s_queue, &item, 0) == pdTRUE) {
-        if (in_flight_count() >= kMaxInFlight) {
-            // Self-heal if OKAY accounting desyncs; otherwise Fire TV control stalls.
-            ESP_LOGW(TAG, "reset inflight counter (%u)", static_cast<unsigned>(in_flight_count()));
-            clear_sent_times();
+    while (s_shell_ready && sent < kSendBatch && in_flight_count() < kMaxInFlight) {
+        const uint32_t free_heap = esp_get_free_heap_size();
+        const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        if (free_heap < 12000 || free_internal < 12000) {
+            ESP_LOGW(TAG, "pause send, low heap=%u internal=%u inflight=%u q=%u",
+                     static_cast<unsigned>(free_heap),
+                     static_cast<unsigned>(free_internal),
+                     static_cast<unsigned>(in_flight_count()),
+                     static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0));
+            break;
+        }
+        if (xQueueReceive(s_queue, &item, 0) != pdTRUE) {
+            break;
         }
         char command[256] = {};
         if (!build_shell_command(item.key, command, sizeof(command))) {
@@ -709,6 +746,23 @@ void adb_task(void*) {
             continue;
         }
         if (s_client.connected()) {
+            if (static_cast<int32_t>(millis() - s_last_status_log_ms) >= 5000) {
+                s_last_status_log_ms = millis();
+                ESP_LOGI(TAG, "status conn=%d shell=%d inflight=%u q=%u heap=%u int=%u min=%u wr_ok=%u wr_fail=%u ok=%u wrte=%u clse=%u drop=%u last=%s",
+                         s_connected.load() ? 1 : 0, s_shell_ready ? 1 : 0,
+                         static_cast<unsigned>(in_flight_count()),
+                         static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0),
+                         static_cast<unsigned>(esp_get_free_heap_size()),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(ESP.getMinFreeHeap()),
+                         static_cast<unsigned>(s_stats.write_ok),
+                         static_cast<unsigned>(s_stats.write_fail),
+                         static_cast<unsigned>(s_stats.okay_recv),
+                         static_cast<unsigned>(s_stats.wrte_recv),
+                         static_cast<unsigned>(s_stats.clse_recv),
+                         static_cast<unsigned>(s_stats.dropped),
+                         s_last_disconnect_reason);
+            }
             if (s_auth_wait_deadline_ms != 0 &&
                 static_cast<int32_t>(millis() - s_auth_wait_deadline_ms) >= 0) {
                 disconnect("auth wait expired");
@@ -738,14 +792,22 @@ void adb_task(void*) {
                 continue;
             }
             s_last_packet_ms = millis();
+            ++s_stats.packets_read;
+            ESP_LOGI(TAG, "rx cmd=0x%08x arg0=%u arg1=%u len=%u inflight=%u q=%u",
+                     static_cast<unsigned>(packet.command), static_cast<unsigned>(packet.arg0),
+                     static_cast<unsigned>(packet.arg1), static_cast<unsigned>(packet.length),
+                     static_cast<unsigned>(in_flight_count()),
+                     static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0));
 
             switch (packet.command) {
                 case kCmdAuth:
+                    ++s_stats.auth_recv;
                     if (!handle_auth(packet)) {
                         disconnect("authentication failed");
                     }
                     break;
                 case kCmdCnxn:
+                    ++s_stats.cnxn_recv;
                     s_auth_wait_deadline_ms = 0;
                     // The 300 s no-packet guard is only for the auth phase. ADB
                     // sends nothing on an idle shell, so keeping it armed here
@@ -758,6 +820,7 @@ void adb_task(void*) {
                     }
                     break;
                 case kCmdOkay:
+                    ++s_stats.okay_recv;
                     if (!s_shell_ready && packet.arg1 == kLocalId) {
                         s_remote_id = packet.arg0;
                         s_shell_ready = true;
@@ -773,10 +836,12 @@ void adb_task(void*) {
                     }
                     break;
                 case kCmdWrte:
+                    ++s_stats.wrte_recv;
                     send_packet(kCmdOkay, kLocalId, s_remote_id, nullptr, 0);
                     observe_shell_output(packet);
                     break;
                 case kCmdClse:
+                    ++s_stats.clse_recv;
                     disconnect("shell closed");
                     break;
                 default:
@@ -831,6 +896,18 @@ bool submit(const char* command) {
         ++s_stats.dropped;
         return false;
     }
+    const uint32_t free_heap = esp_get_free_heap_size();
+    const uint32_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t queued = uxQueueMessagesWaiting(s_queue);
+    if (free_heap < 12000 || free_internal < 12000 || queued >= (kQueueLength - 4) || in_flight_count() >= kMaxInFlight) {
+        ++s_stats.dropped;
+        ESP_LOGW(TAG, "drop %s: heap=%u internal=%u q=%u inflight=%u", command,
+                 static_cast<unsigned>(free_heap),
+                 static_cast<unsigned>(free_internal),
+                 static_cast<unsigned>(queued),
+                 static_cast<unsigned>(in_flight_count()));
+        return false;
+    }
     AdbItem item = {};
     item.enqueued_us = micros();
     std::strncpy(item.key, command, sizeof(item.key) - 1);
@@ -860,6 +937,30 @@ bool enabled() {
 
 bool connected() {
     return s_connected.load();
+}
+
+void format_status(char* out, size_t out_size) {
+    if (out == nullptr || out_size == 0) {
+        return;
+    }
+    std::snprintf(out, out_size,
+                  "adb conn=%d shell=%d enabled=%d inflight=%u q=%u heap=%u int=%u min=%u wr_ok=%u wr_fail=%u ok=%u wrte=%u clse=%u drop=%u tout=%u ca=%u cf=%u last=%s\n",
+                  s_connected.load() ? 1 : 0, s_shell_ready ? 1 : 0, s_enabled.load() ? 1 : 0,
+                  static_cast<unsigned>(in_flight_count()),
+                  static_cast<unsigned>(s_queue != nullptr ? uxQueueMessagesWaiting(s_queue) : 0),
+                  static_cast<unsigned>(esp_get_free_heap_size()),
+                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                  static_cast<unsigned>(ESP.getMinFreeHeap()),
+                  static_cast<unsigned>(s_stats.write_ok),
+                  static_cast<unsigned>(s_stats.write_fail),
+                  static_cast<unsigned>(s_stats.okay_recv),
+                  static_cast<unsigned>(s_stats.wrte_recv),
+                  static_cast<unsigned>(s_stats.clse_recv),
+                  static_cast<unsigned>(s_stats.dropped),
+                  static_cast<unsigned>(s_stats.timeouts),
+                  static_cast<unsigned>(s_stats.connect_attempts),
+                  static_cast<unsigned>(s_stats.connect_failures),
+                  s_last_disconnect_reason);
 }
 
 bool public_key_line(std::string& out) {
