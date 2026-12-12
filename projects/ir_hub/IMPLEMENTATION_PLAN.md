@@ -1090,6 +1090,8 @@ Fix (current): cap in-flight WRTEs and send in small batches (`kMaxInFlight=8`, 
 
 Result (reduced build, script+radio off, 180s burst): no `write failed`/disconnect, PS3 input continuous, ADB progressed (`wr_ok=253 wr_fail=0 ok=84 wrte=167 drop=13`, heap recovered to ~14.8 kB / largest ~14.3 kB, min ~18.2 kB). Degrades to brief drops only during transient heap dips, not a freeze.
 
+Recent findings (2026-12): after logging cleanup commit `2127cde` (no ADB control-flow changes), ADB appeared broken because the firmware was flashed as a **default** build (script server + radio socket enabled). The last stable test used the **reduced** build (`-DIR_HUB_SCRIPT_SERVER_ENABLED=0 -DIR_HUB_RADIO_SOCKET_ENABLED=0`); reflashing the same `2127cde` code with reduced flags restored Fire TV connection. So script server and/or radio socket enabled can make ADB fail (likely heap/resource pressure) - root cause still to isolate. User also reports Fire TV button-response latency/delays with logging removed vs the logging build (`a1fa28d`); cause TBD (needs measurement; logging may affect timing/backpressure/heap).
+
 Operational notes (kept): stop host `adb` while testing ESP32 ADB; kill by exact process name and do not run `adb disconnect` after (it starts a server). Do not hard-code Fire TV IP. Opening pyserial resets ESP32 - keep one serial session open for observation. Secret key file must never be committed/printed.
 
 ### Phase 7: Peripheral hardware bring-up, integration, and hardening
